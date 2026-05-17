@@ -1,0 +1,262 @@
+
+===============================================================================
+PubMed 文献检索完整流程指南
+===============================================================================
+
+【说明】
+本流程用于从PubMed API检索文献并保存为CSV文件，包含中文表头。
+其他智能体可完全按照此步骤复刻。
+
+
+-------------------------------------------------------------------------------
+第一步：安装依赖
+-------------------------------------------------------------------------------
+
+运行以下命令安装所需Python包：
+
+pip install langchain-community xmltodict requests
+
+
+-------------------------------------------------------------------------------
+第二步：完整代码
+-------------------------------------------------------------------------------
+
+将以下代码保存为 pubmed_search.py 文件：
+
+========================= 代码开始 =========================
+import xmltodict
+import requests
+import csv
+import re
+
+
+def clean_text(text):
+    """清理文本中的特殊字符"""
+    if not text:
+        return ""
+    if isinstance(text, dict):
+        text = text.get("#text", str(text))
+    text = str(text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def search_pubmed_and_save_csv(query_term, min_year=2023, max_results=30, csv_filename="pubmed_results.csv"):
+    """
+    搜索PubMed文献并保存为CSV文件
+
+    Args:
+        query_term: 搜索关键词 (如: "plant comparative transcriptomics")
+        min_year: 最小年份 (如: 2023)
+        max_results: 返回结果数量
+        csv_filename: 输出CSV文件名
+    """
+
+    # 构建查询
+    query = f'({query_term}[Title/Abstract]) AND ("{min_year}/01/01"[Date - Publication] : "3000/12/31"[Date - Publication])'
+
+    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+
+    print(f"正在搜索: {query_term} (从{min_year}年至今)...")
+
+    # 步骤1: 搜索文献ID
+    esearch_url = base_url + "esearch.fcgi"
+    params = {"db": "pubmed", "term": query, "retmax": max_results, "retmode": "json"}
+    response = requests.get(esearch_url, params=params)
+    search_data = response.json()
+    id_list = search_data.get("esearchresult", {}).get("idlist", [])
+
+    if not id_list:
+        print("未找到相关文献")
+        return
+
+    # 步骤2: 获取详细信息
+    efetch_url = base_url + "efetch.fcgi"
+    params = {"db": "pubmed", "id": ",".join(id_list), "retmode": "xml"}
+    response = requests.get(efetch_url, params=params)
+    data = xmltodict.parse(response.content)
+
+    articles = data.get("PubmedArticleSet", {}).get("PubmedArticle", [])
+    if not isinstance(articles, list):
+        articles = [articles]
+
+    # 高影响因子期刊列表 (可根据需要修改)
+    high_if_journals = [
+        "Nature Plants", "Nature Communications", "Plant Cell",
+        "New Phytologist", "Plant Biotechnology Journal",
+        "Plant Physiology", "The Plant Journal", "Molecular Plant",
+        "Plant Cell Reports", "Molecular Plant Pathology"
+    ]
+
+    results = []
+    for idx, article in enumerate(articles, 1):
+        medline = article.get("MedlineCitation", {})
+        article_data = medline.get("Article", {})
+        journal = article_data.get("Journal", {})
+
+        # 提取信息
+        title = clean_text(article_data.get("ArticleTitle", ""))
+        journal_name = clean_text(journal.get("Title", ""))
+
+        pub_date = journal.get("JournalIssue", {}).get("PubDate", {})
+        year = pub_date.get("Year", "")
+        month = pub_date.get("Month", "")
+        date_str = f"{year}-{month}" if year else ""
+
+        pmid = medline.get("PMID", {}).get("#text", "") if isinstance(medline.get("PMID"), dict) else medline.get("PMID", "")
+        pmid = str(pmid)
+
+        # 摘要
+        abstract = ""
+        abstract_data = article_data.get("Abstract", {})
+        if abstract_data:
+            abs_text = abstract_data.get("AbstractText", "")
+            if isinstance(abs_text, list):
+                abstract_parts = []
+                for part in abs_text:
+                    if isinstance(part, dict):
+                        label = part.get("@Label", "")
+                        text = clean_text(part.get("#text", ""))
+                        if label:
+                            abstract_parts.append(f"{label}: {text}")
+                        else:
+                            abstract_parts.append(text)
+                    else:
+                        abstract_parts.append(clean_text(part))
+                abstract = " ".join(abstract_parts)
+            elif isinstance(abs_text, dict):
+                abstract = clean_text(abs_text.get("#text", ""))
+            else:
+                abstract = clean_text(abs_text)
+
+        # 作者
+        authors = ""
+        author_list = article_data.get("AuthorList", {}).get("Author", [])
+        if isinstance(author_list, list):
+            author_names = []
+            for a in author_list[:5]:
+                last = a.get("LastName", "")
+                initials = a.get("Initials", "")
+                if last:
+                    author_names.append(f"{last} {initials}")
+            if len(author_list) > 5:
+                author_names.append("et al.")
+            authors = ", ".join(author_names)
+        elif isinstance(author_list, dict):
+            authors = f"{author_list.get('LastName', '')} {author_list.get('Initials', '')}"
+
+        # 判断是否高影响因子
+        journal_upper = journal_name.lower()
+        is_high_if = any(hif.lower() in journal_upper for hif in high_if_journals)
+        high_if_flag = "是" if is_high_if else "否"
+
+        url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+
+        results.append({
+            "序号": idx,
+            "标题": title,
+            "期刊": journal_name,
+            "发表日期": date_str,
+            "作者": authors,
+            "PMID": pmid,
+            "链接": url,
+            "摘要": abstract,
+            "高影响因子期刊": high_if_flag
+        })
+
+    # 保存CSV
+    with open(csv_filename, "w", newline="", encoding="utf-8-sig") as f:
+        fieldnames = ["序号", "标题", "期刊", "发表日期", "作者", "PMID", "链接", "摘要", "高影响因子期刊"]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in results:
+            writer.writerow(row)
+
+    # 保存高影响因子单独文件
+    high_if_results = [r for r in results if r["高影响因子期刊"] == "是"]
+    if high_if_results:
+        high_if_filename = csv_filename.replace(".csv", "_高影响因子.csv")
+        with open(high_if_filename, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in high_if_results:
+                writer.writerow(row)
+        print(f"高影响因子文献已保存到: {high_if_filename}")
+
+    print(f"\n完成！共检索到 {len(results)} 篇文献")
+    print(f"已保存到: {csv_filename}")
+    print(f"其中高影响因子期刊: {len(high_if_results)} 篇")
+
+    return results
+
+
+# ========== 使用示例 ==========
+if __name__ == "__main__":
+    # 示例1: 植物比较转录组学 (2023年至今)
+    search_pubmed_and_save_csv(
+        query_term="plant comparative transcriptomics OR plant transcriptome analysis OR plant RNA-seq",
+        min_year=2023,
+        max_results=30,
+        csv_filename="植物比较转录组学文献.csv"
+    )
+
+    # 示例2: 其他主题 (取消注释使用)
+    # search_pubmed_and_save_csv(
+    #     query_term="cancer immunotherapy",
+    #     min_year=2022,
+    #     max_results=20,
+    #     csv_filename="肿瘤免疫治疗文献.csv"
+    # )
+========================= 代码结束 =========================
+
+
+-------------------------------------------------------------------------------
+第三步：运行代码
+-------------------------------------------------------------------------------
+
+1. 确保已安装依赖
+2. 修改代码底部的 search_pubmed_and_save_csv() 参数
+3. 运行: python pubmed_search.py
+
+
+-------------------------------------------------------------------------------
+参数说明
+-------------------------------------------------------------------------------
+
+query_term: 搜索关键词，支持AND/OR，例如:
+    - "COVID-19 vaccine"
+    - "plant comparative transcriptomics OR plant RNA-seq"
+
+min_year: 最小年份，只搜索该年份之后的文献
+
+max_results: 最大返回结果数 (建议不超过100)
+
+csv_filename: 输出文件名
+
+
+-------------------------------------------------------------------------------
+注意事项
+-------------------------------------------------------------------------------
+
+1. PubMed API不提供影响因子数据，代码通过期刊名称判断是否为高影响因子
+2. 高影响因子期刊列表可在代码中修改 high_if_journals 变量
+3. CSV文件使用utf-8-sig编码，可直接用Excel打开
+4. PubMed API有请求频率限制，请不要过于频繁调用
+
+
+-------------------------------------------------------------------------------
+高影响因子期刊参考列表
+-------------------------------------------------------------------------------
+
+植物学领域:
+- Nature Plants (IF~20)
+- Nature Communications (IF~17)
+- Plant Cell (IF~12)
+- New Phytologist (IF~10)
+- Plant Biotechnology Journal (IF~14)
+- Plant Physiology (IF~8)
+- The Plant Journal (IF~7)
+- Molecular Plant (IF~21)
+
+可根据需要在代码中添加更多期刊。
+===============================================================================
